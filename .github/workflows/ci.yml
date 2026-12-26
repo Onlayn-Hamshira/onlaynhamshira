@@ -98,6 +98,8 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     environment: production # supplies DEPLOY_HOST / DEPLOY_USER / DEPLOY_SSH_KEY
+    permissions:
+      packages: read
     env:
       TAG: ${{ needs.build.outputs.tag }}
     steps:
@@ -128,10 +130,25 @@ jobs:
           ssh target "docker service inspect $SWARM_SERVICE >/dev/null 2>&1" \
             || { echo "::error::$SWARM_SERVICE is not in the stack"; exit 1; }
 
+      # The box's own registry login died on 2026-11-11 ("error from registry:
+      # denied"), and Swarm rolled the new image back. This job's token can always
+      # pull what the build job pushed, and it ends with the job. A throwaway
+      # DOCKER_CONFIG leaves the box's login alone.
+      - name: Sign in to the registry
+        id: reg
+        env:
+          REG_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          dir=$(ssh target 'umask 077 && mktemp -d /tmp/ghcr-deploy.XXXXXX')
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+          printf '%s' "$REG_TOKEN" \
+            | ssh target "DOCKER_CONFIG='$dir' docker login ghcr.io -u '${{ github.actor }}' --password-stdin" >/dev/null
+
       - name: Rolling update
         run: |
           set -e
-          ssh target "docker service update \
+          ssh target "DOCKER_CONFIG='${{ steps.reg.outputs.dir }}' docker service update \
             --image '$IMAGE:$TAG' \
             --update-order start-first \
             --update-failure-action rollback \
@@ -169,6 +186,10 @@ jobs:
           echo "::error::$SWARM_SERVICE did not converge within 10 minutes"
           ssh target "docker service ps $SWARM_SERVICE --no-trunc" | head -8
           exit 1
+
+      - name: Remove the registry sign-in
+        if: always() && steps.reg.outputs.dir != ''
+        run: ssh target "rm -rf '${{ steps.reg.outputs.dir }}'"
 
   # A version tag means "this is what shipped": only after the rollout held.
   release:
